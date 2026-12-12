@@ -751,16 +751,20 @@
       var bannerToClear = UI.banner === "unavailable";
       DB_STATUS = "ready";
       if (bannerToClear) UI.banner = null;
-      if (json === lastStateJson && !wasNotReady && !bannerToClear) return;
+      if (json === lastStateJson && !wasNotReady && !bannerToClear) {
+        if (handleAwayPending_()) render();
+        return;
+      }
       lastStateJson = json;
       applyStateSnapshot_(state);
       retryPendingForced_();
+      var awayChanged = handleAwayPending_();
       // FIX: while a student is in the middle of an exam, don't rebuild the
       // page just because someone else submitted — that re-render was wiping
       // the answers on their screen. Only redraw if this exam closed or vanished.
       if (UI.role === "student" && UI.screen === "take") {
         var takingEx = examById(UI.studentExamId);
-        if (takingEx && isExamOpen(takingEx)) return;
+        if (takingEx && isExamOpen(takingEx) && !awayChanged) return;
       }
       render();
     }, function () {
@@ -1014,9 +1018,13 @@
   // While a student has a quiz open, leaving the quiz page counts as a
   // "leave": switching to another tab, window or app, minimizing the browser,
   // or navigating/reloading this tab. A webpage can't see WHAT was opened —
-  // only that the student is no longer on the quiz. The first leave shows a
-  // warning; the second submits the quiz on the spot with the answers so far.
+  // only that the student is no longer on the quiz. The first leave starts a
+  // 30-second countdown: back on the quiz in time, the student gets a warning
+  // and carries on; still away when it runs out, the quiz is submitted with
+  // the answers so far. A second leave submits the quiz on the spot.
   var LEAVE_WARNING_TEXT = "Do not open another site while taking a quiz.";
+  var LEAVE_LIMIT_MS = 30000;
+  var LEAVE_LIMIT_SEC = Math.round(LEAVE_LIMIT_MS / 1000);
   // Focus moving off the page while it's still on screen (another window
   // beside it, the address bar) only counts once it has lasted this long, so
   // a stray click outside the page isn't treated as leaving.
@@ -1024,10 +1032,13 @@
   var LEAVE_MEM = {};        // fallback copy when localStorage is unavailable
   var leaveAway = false;     // true from the moment a leave is counted until the student is back
   var leaveBlurTimer = null;
+  var leaveLimitTimer = null; // fires when the 30 seconds are up
+  var leaveTickTimer = null;  // updates the seconds-left line in the warning
   var FORCED_EXAM_ID = null; // exam that was auto-submitted in this visit (for the notice on the result screen)
 
-  // The count lives in localStorage (not just in memory) so reloading or
-  // reopening the page doesn't hand the student a fresh warning.
+  // The record lives in localStorage (not just in memory) so reloading or
+  // reopening the page doesn't hand the student a fresh start.
+  // { count: leaves so far, ack: warning dismissed, leftAt: when the current leave began (ms) or null }
   function leaveKey(examId, studentId) { return "gradebook_leave_" + submissionDocId(examId, studentId); }
   function getLeave(examId, studentId) {
     var k = leaveKey(examId, studentId);
@@ -1038,7 +1049,7 @@
         if (v && typeof v.count === "number") return v;
       }
     } catch (e) {}
-    return LEAVE_MEM[k] ? clone(LEAVE_MEM[k]) : { count: 0, ack: false };
+    return LEAVE_MEM[k] ? clone(LEAVE_MEM[k]) : { count: 0, ack: false, leftAt: null };
   }
   function setLeave(examId, studentId, rec) {
     var k = leaveKey(examId, studentId);
@@ -1061,6 +1072,43 @@
     return { ex: ex, identity: identity };
   }
 
+  function buildSubmission_(ex, identity, answers) {
+    var graded = scoreSubmission(ex, answers);
+    return {
+      id: submissionDocId(ex.id, identity.studentId), examId: ex.id, studentId: identity.studentId, studentName: identity.name,
+      answers: clone(answers), score: graded.score, max: graded.max, detail: graded.detail,
+      submittedAt: new Date().toISOString()
+    };
+  }
+
+  // When the quiz page itself goes away (the tab is closed, or the student
+  // goes to another site in the same tab), nothing on this page can run when
+  // the 30 seconds are up. So the answers so far are kept on this device, and
+  // the next time Gradebook is open here: back within 30 seconds, the student
+  // carries on where they were; later than that, those answers are submitted.
+  var AWAY_KEY = "gradebook_away_pending";
+  function getAway() {
+    try {
+      var raw = localStorage.getItem(AWAY_KEY);
+      if (!raw) return null;
+      var v = JSON.parse(raw);
+      if (v && v.submission && v.leftAt && Date.now() - v.leftAt < PENDING_MAX_AGE_MS) return v;
+      localStorage.removeItem(AWAY_KEY);
+    } catch (e) {}
+    return null;
+  }
+  function setAway(submission, leftAt) {
+    try { localStorage.setItem(AWAY_KEY, JSON.stringify({ submission: submission, leftAt: leftAt })); } catch (e) {}
+  }
+  function clearAway() {
+    try { localStorage.removeItem(AWAY_KEY); } catch (e) {}
+  }
+
+  function stopLeaveTimers_() {
+    if (leaveLimitTimer) { clearTimeout(leaveLimitTimer); leaveLimitTimer = null; }
+    if (leaveTickTimer) { clearInterval(leaveTickTimer); leaveTickTimer = null; }
+  }
+
   function registerLeave() {
     if (leaveAway) return; // this leave has already been counted
     var q = quizInProgress();
@@ -1068,18 +1116,61 @@
     leaveAway = true;
     var rec = getLeave(q.ex.id, q.identity.studentId);
     rec.count += 1;
-    if (rec.count === 1) {
-      rec.ack = false;
-      setLeave(q.ex.id, q.identity.studentId, rec);
-      refreshLeaveNotice();
-      syncLeaveWarning();
-    } else {
+    if (rec.count >= 2) {
+      // Second leave: no countdown, the quiz is submitted right away.
+      leaveAway = false;
+      stopLeaveTimers_();
+      clearAway();
       doSubmitExam(true);
+      return;
     }
+    rec.ack = false;
+    rec.leftAt = Date.now();
+    setLeave(q.ex.id, q.identity.studentId, rec);
+    refreshLeaveNotice();
+    syncLeaveWarning();
+    stopLeaveTimers_();
+    leaveLimitTimer = setTimeout(leaveLimitReached_, LEAVE_LIMIT_MS);
+    leaveTickTimer = setInterval(updateLeaveCountdown_, 1000);
   }
-  function markReturned() {
+
+  // The 30 seconds are up and the student isn't back: submit what they have.
+  function leaveLimitReached_() {
+    leaveLimitTimer = null;
+    if (!leaveAway) return;
+    var q = quizInProgress();
+    if (!q) { leaveAway = false; stopLeaveTimers_(); return; }
+    var rec = getLeave(q.ex.id, q.identity.studentId);
+    if (rec.leftAt && Date.now() - rec.leftAt < LEAVE_LIMIT_MS - 250) {
+      leaveLimitTimer = setTimeout(leaveLimitReached_, 500); // fired a little early
+      return;
+    }
     leaveAway = false;
+    stopLeaveTimers_();
+    clearAway();
+    doSubmitExam(true);
+  }
+
+  function markReturned() {
     if (leaveBlurTimer) { clearTimeout(leaveBlurTimer); leaveBlurTimer = null; }
+    if (!leaveAway) return;
+    var q = quizInProgress();
+    if (q) {
+      var rec = getLeave(q.ex.id, q.identity.studentId);
+      // Phones (and some browsers) pause a page's timers while it's in the
+      // background, so the clock is checked again here, on the way back.
+      if (rec.leftAt && Date.now() - rec.leftAt >= LEAVE_LIMIT_MS) {
+        if (leaveLimitTimer) { clearTimeout(leaveLimitTimer); leaveLimitTimer = null; }
+        leaveLimitReached_();
+        return;
+      }
+      rec.leftAt = null;
+      setLeave(q.ex.id, q.identity.studentId, rec);
+    }
+    leaveAway = false;
+    stopLeaveTimers_();
+    clearAway();
+    syncLeaveWarning();
   }
 
   // The reminder strip at the top of the quiz.
@@ -1089,7 +1180,8 @@
         "If you leave this page again, your quiz will be submitted immediately.</span></div>";
     }
     return '<div id="leave-notice" class="banner banner-info" style="margin-bottom:16px"><span><strong>Stay on this page until you submit.</strong> ' +
-      esc(LEAVE_WARNING_TEXT) + " The first time you leave you get a warning; the second time your quiz is submitted immediately.</span></div>";
+      esc(LEAVE_WARNING_TEXT) + " If you leave this page, you must come back within " + LEAVE_LIMIT_SEC +
+      " seconds, or your quiz is submitted automatically with the answers you have so far. If you leave a second time, your quiz is submitted immediately.</span></div>";
   }
   // Swaps just the strip, not the whole page, so the student's place in the quiz isn't disturbed.
   function refreshLeaveNotice() {
@@ -1111,6 +1203,7 @@
       '<p class="eyebrow">Warning</p>' +
       '<h2 id="leave-title">' + esc(LEAVE_WARNING_TEXT) + "</h2>" +
       '<p class="sub" id="leave-desc">You left the quiz page. This is your only warning &mdash; if you leave again (another tab, window, app or site), your quiz will be submitted immediately with the answers you have so far.</p>' +
+      '<p class="sub" id="leave-countdown" style="font-weight:600;color:var(--bad)" hidden></p>' +
       '<button type="button" class="btn btn-primary btn-block" id="leave-ack">I understand &mdash; return to the quiz</button>' +
       "</div>";
     document.body.appendChild(el);
@@ -1125,6 +1218,18 @@
     });
     return el;
   }
+  // While the student is away but the page is still on screen (a window
+  // beside it, say), the warning shows how many seconds are left.
+  function updateLeaveCountdown_() {
+    var line = document.getElementById("leave-countdown");
+    if (!line) return;
+    var q = leaveAway ? quizInProgress() : null;
+    var rec = q ? getLeave(q.ex.id, q.identity.studentId) : null;
+    if (!rec || !rec.leftAt) { line.hidden = true; return; }
+    var left = Math.max(0, Math.ceil((LEAVE_LIMIT_MS - (Date.now() - rec.leftAt)) / 1000));
+    line.textContent = "Come back to the quiz now: " + left + (left === 1 ? " second" : " seconds") + " left before it is submitted.";
+    line.hidden = false;
+  }
   function syncLeaveWarning() {
     var q = quizInProgress();
     var rec = q ? getLeave(q.ex.id, q.identity.studentId) : null;
@@ -1132,10 +1237,51 @@
     var el = document.getElementById("leave-overlay");
     if (!show) { if (el) el.hidden = true; return; }
     el = leaveOverlayEl();
+    updateLeaveCountdown_();
     if (el.hidden) {
       el.hidden = false;
       try { el.querySelector("#leave-ack").focus(); } catch (e) {}
     }
+  }
+
+  // Called after each read of the sheet: settles a leave that was still
+  // running when the quiz page went away (see AWAY_KEY above). Returns true
+  // when it changed what should be on screen.
+  function handleAwayPending_() {
+    var a = getAway();
+    if (!a) return false;
+    var sub = a.submission;
+    if (!examById(sub.examId) || submissionFor(sub.examId, sub.studentId)) { clearAway(); return false; }
+    var identity = getIdentity();
+    var onIt = UI.role === "student" && UI.screen === "take" && UI.studentExamId === sub.examId &&
+      !!identity && sameId(identity.studentId, sub.studentId);
+    if (Date.now() - a.leftAt >= LEAVE_LIMIT_MS) {
+      // Away too long: submit the answers the student had when they left.
+      clearAway();
+      clearLeave(sub.examId, sub.studentId);
+      sub.submittedAt = new Date().toISOString();
+      STATE.submissions = STATE.submissions.concat([sub]);
+      LOCAL_RESULT = sub;
+      if (onIt) { FORCED_EXAM_ID = sub.examId; UI.screen = "result"; }
+      setPendingForced(sub);
+      pendingSentThisLoad = true;
+      leaveAway = false;
+      stopLeaveTimers_();
+      applyAction({ type: "submitExam", submission: sub });
+      return true;
+    }
+    if (onIt) {
+      // Back in time: carry on with the answers they had.
+      clearAway();
+      ANSWERS = clone(sub.answers || {});
+      var rec = getLeave(sub.examId, sub.studentId);
+      rec.leftAt = null;
+      setLeave(sub.examId, sub.studentId, rec);
+      leaveAway = false;
+      stopLeaveTimers_();
+      return true;
+    }
+    return false; // not back on the quiz yet: checked again on the next read
   }
 
   // An auto-submitted quiz is also kept on this device until the sheet is
@@ -1201,6 +1347,11 @@
     window.addEventListener("pageshow", markReturned);
     window.addEventListener("pagehide", function () {
       registerLeave();
+      var q = quizInProgress();
+      if (q) {
+        var rec = getLeave(q.ex.id, q.identity.studentId);
+        setAway(buildSubmission_(q.ex, q.identity, ANSWERS), rec.leftAt || Date.now());
+      }
       var p = getPendingForced();
       if (p) beaconSubmit_(p);
     });
@@ -1373,6 +1524,9 @@
 
   function studentTakeHtml(identity) {
     var ex = examById(UI.studentExamId);
+    // Right after a reload the sheet hasn't been read yet: wait for it rather
+    // than dropping the student back to the exam list mid-quiz.
+    if (!ex && DB_STATUS === "loading") return '<div class="pagehead"><p class="eyebrow">Student</p><h1>Loading&hellip;</h1></div>';
     if (!ex) { UI.screen = "exams"; return studentExamsHtml(identity); }
     if (submissionFor(ex.id, identity.studentId)) { UI.screen = "result"; return studentResultHtml(identity); }
     if (!isExamOpen(ex)) {
@@ -1411,6 +1565,9 @@
 
   function studentResultHtml(identity) {
     var ex = examById(UI.studentExamId);
+    // Right after a reload the sheet hasn't been read yet: wait for it rather
+    // than dropping the student back to the exam list mid-quiz.
+    if (!ex && DB_STATUS === "loading") return '<div class="pagehead"><p class="eyebrow">Student</p><h1>Loading&hellip;</h1></div>';
     if (!ex) { UI.screen = "exams"; return studentExamsHtml(identity); }
     // Prefer the synced copy from the shared database whenever it's arrived —
     // it reflects anything the instructor has since done (an overridden
@@ -1857,13 +2014,11 @@
     if (!identity || !ex) return;
     if (submissionFor(ex.id, identity.studentId)) { UI.screen = "result"; render(); return; }
     if (!isExamOpen(ex)) { render(); return; } // studentTakeHtml now shows the "deadline passed" message
-    var graded = scoreSubmission(ex, ANSWERS);
-    var submission = {
-      id: submissionDocId(ex.id, identity.studentId), examId: ex.id, studentId: identity.studentId, studentName: identity.name,
-      answers: clone(ANSWERS), score: graded.score, max: graded.max, detail: graded.detail,
-      submittedAt: new Date().toISOString()
-    };
+    var submission = buildSubmission_(ex, identity, ANSWERS);
     LOCAL_RESULT = submission;
+    leaveAway = false;
+    stopLeaveTimers_();
+    clearAway();
     // Count it as submitted on this page straight away, so the quiz is locked
     // even in the few seconds before the sheet confirms the score. The next
     // read from the sheet replaces this list with what was actually saved.
