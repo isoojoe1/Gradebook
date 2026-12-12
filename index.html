@@ -715,12 +715,12 @@
   // Apps Script here, reads and writes alike, goes through a <script> tag
   // rather than fetch(). See the matching comment above doGet in Code.gs.
   var __jsonpSeq = 0;
-  function jsonpCall_(params) {
+  function jsonpCall_(params, timeoutMs) {
     return new Promise(function (resolve, reject) {
       var cbName = "__gbcb" + (__jsonpSeq++) + "_" + Math.random().toString(36).slice(2);
       var settled = false;
       var script = document.createElement("script");
-      var timer = setTimeout(function () { finish(reject, new Error("timeout")); }, 15000);
+      var timer = setTimeout(function () { finish(reject, new Error("timeout")); }, timeoutMs || 15000);
       function cleanup() {
         clearTimeout(timer);
         try { delete window[cbName]; } catch (e) { window[cbName] = undefined; }
@@ -786,10 +786,73 @@
     removeSubmission: 1
   };
 
-  function postAction_(action, payload, password) {
-    var params = { action: action, payload: JSON.stringify(payload || {}) };
+  // A request is a URL, and URLs have a length limit — a long exam (or the
+  // answers to one) is far past it. So anything big is cut into numbered
+  // pieces, sent a few at a time (uploadChunk), and then one commitUpload
+  // asks the server to put them back together and run the real action.
+  // Small requests still go in one go, exactly as before.
+  var URL_SAFE_LEN = 6000;     // longest single request we send as-is
+  var CHUNK_ENCODED_LEN = 5500; // target size of one piece, once URL-encoded
+  var CHUNK_PARALLEL = 4;
+
+  function splitForUrl_(str) {
+    var chunks = [];
+    var i = 0;
+    while (i < str.length) {
+      var step = Math.min(CHUNK_ENCODED_LEN, str.length - i);
+      var piece;
+      for (;;) {
+        var end = i + step;
+        // never cut a two-part character (emoji, some symbols) in half
+        var c = str.charCodeAt(end - 1);
+        if (end < str.length && c >= 0xd800 && c <= 0xdbff) end--;
+        piece = str.slice(i, end);
+        if (encodeURIComponent(piece).length <= CHUNK_ENCODED_LEN || step <= 1) break;
+        step = Math.max(1, Math.floor(step * 0.6));
+      }
+      chunks.push(piece);
+      i += piece.length;
+    }
+    return chunks;
+  }
+
+  function sendChunk_(uploadId, index, total, data, triesLeft) {
+    return jsonpCall_({ action: "uploadChunk", uploadId: uploadId, index: index, total: total, data: data }, 20000).then(function (res) {
+      if (!res || !res.ok) throw new Error((res && res.error) || "chunk_failed");
+    }).catch(function (err) {
+      if (triesLeft > 0) return sendChunk_(uploadId, index, total, data, triesLeft - 1);
+      throw err;
+    });
+  }
+
+  function postAction_(action, payload, password, onProgress) {
+    var json = JSON.stringify(payload || {});
+    var params = { action: action, payload: json };
     if (password !== undefined) params.password = password;
-    return jsonpCall_(params);
+    var approxLen = API_URL.length + 80 + encodeURIComponent(json).length + (password ? encodeURIComponent(password).length : 0);
+    if (approxLen <= URL_SAFE_LEN) return jsonpCall_(params);
+
+    var chunks = splitForUrl_(json);
+    var uploadId = (Date.now().toString(36) + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2)).replace(/[^a-z0-9]/g, "").slice(0, 32);
+    var next = 0, done = 0;
+    function report() { if (onProgress) { try { onProgress(done, chunks.length); } catch (e) {} } }
+    report();
+    function worker() {
+      if (next >= chunks.length) return Promise.resolve();
+      var idx = next++;
+      return sendChunk_(uploadId, idx, chunks.length, chunks[idx], 2).then(function () {
+        done++;
+        report();
+        return worker();
+      });
+    }
+    var workers = [];
+    for (var w = 0; w < Math.min(CHUNK_PARALLEL, chunks.length); w++) workers.push(worker());
+    return Promise.all(workers).then(function () {
+      var commit = { action: "commitUpload", uploadId: uploadId, total: chunks.length, innerAction: action };
+      if (password !== undefined) commit.password = password;
+      return jsonpCall_(commit, 60000);
+    });
   }
 
   // A submission's id is deterministic (exam + student), not random: a
@@ -807,12 +870,14 @@
   // Every UI action becomes one POST — type maps straight to the backend's
   // action name, and everything else on the object becomes its payload, so
   // this needs no per-action translation table on the client side.
-  function applyAction(action) {
+  function applyAction(action, opts) {
+    opts = opts || {};
     var type = action.type;
     var payload = {};
     Object.keys(action).forEach(function (k) { if (k !== "type") payload[k] = action[k]; });
     var password = TEACHER_ACTIONS[type] ? UI.teacherPassword : undefined;
-    postAction_(type, payload, password).then(function (res) {
+    postAction_(type, payload, password, opts.onProgress).then(function (res) {
+      if (!(res && res.ok) && opts.onFail) opts.onFail();
       if (res && res.ok) {
         applyStateSnapshot_(res.state);
         afterWrite({ ok: true });
@@ -833,12 +898,33 @@
         afterWrite({ ok: false, error: (res && res.error) || "unknown" });
       }
     }, function (err) {
+      if (opts.onFail) opts.onFail();
       if (type === "submitExam") lastStateJson = null; // re-read the sheet on the next poll: it decides whether the score was saved
       afterWrite({ ok: false, error: err });
     });
   }
 
+  // Saves a new exam. A long one goes up in parts, with a progress line;
+  // if the save fails, the exam just built (or uploaded from Word) is put
+  // back on screen so it can simply be saved again instead of redone.
+  function saveExam_(exam, draftBackup) {
+    var first = true;
+    applyAction({ type: "addExam", exam: exam }, {
+      onProgress: function (done, total) {
+        savingProgress = { title: exam.title, done: done, total: total };
+        if (first || done === total || done % 2 === 0) render();
+        first = false;
+      },
+      onFail: function () {
+        savingProgress = null;
+        savedExamNotice = null;
+        if (draftBackup) { DRAFT = draftBackup; UI.builderOpen = true; }
+      }
+    });
+  }
+
   function afterWrite(result) {
+    savingProgress = null;
     if (result && result.readOnly) {
       UI.banner = "readonly";
     } else if (result && result.unavailable) {
@@ -911,6 +997,7 @@
   var uploadError = "";
   var manualError = "";
   var answerKeyMsg = "";
+  var savingProgress = null; // { title, done, total } while a long exam is being sent in parts
   var savedExamNotice = null; // { title, courseId } — shown right after a save, asking "add another or done?"
   var rosterUploadMsg = "";
   var rosterUploadError = "";
@@ -1087,8 +1174,14 @@
   // Nothing reads the reply; the backend does the write when the request arrives.
   function beaconSubmit_(submission) {
     try {
-      var url = API_URL + "?callback=__gbnoop&action=submitExam&payload=" + encodeURIComponent(JSON.stringify({ submission: submission }));
-      if (window.fetch) fetch(url, { method: "GET", mode: "no-cors", keepalive: true }).catch(function () {});
+      // Sent as a POST body (handled by doPost in Code.gs), so a long quiz's
+      // answers aren't squeezed into a URL. keepalive caps a body at 64 KB;
+      // above that, a plain POST still usually gets out before the tab closes.
+      if (!window.fetch) return;
+      var body = JSON.stringify({ action: "submitExam", payload: { submission: submission } });
+      var opts = { method: "POST", mode: "no-cors", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: body };
+      if (body.length < 60000) opts.keepalive = true;
+      fetch(API_URL, opts).catch(function () {});
     } catch (e) {}
   }
 
@@ -1145,6 +1238,10 @@
   }
 
   function bannerHtml() {
+    if (savingProgress) {
+      var pct = savingProgress.total ? Math.round(100 * savingProgress.done / savingProgress.total) : 0;
+      return '<div class="banner banner-info" style="margin-bottom:16px">Saving &#8220;' + esc(savingProgress.title) + '&#8221; &mdash; it&#39;s a long exam, so it&#39;s being sent in ' + savingProgress.total + ' parts (' + (savingProgress.done >= savingProgress.total ? "finishing up" : pct + "%") + '). Keep this page open until this message goes away.</div>';
+    }
     if (UI.banner === "readonly") {
       return '<div class="banner banner-warn" style="margin-bottom:16px">Your instructor password wasn&#39;t accepted, so that last action wasn&#39;t saved. Sign back in to Instructor with the current password and try again.</div>';
     }
@@ -1467,7 +1564,9 @@
     }).join("");
     if (!DRAFT) DRAFT = freshDraft();
     var builderSection;
-    if (savedExamNotice && savedExamNotice.courseId === cid) {
+    if (savingProgress) {
+      builderSection = ""; // the progress banner at the top says what's happening
+    } else if (savedExamNotice && savedExamNotice.courseId === cid) {
       builderSection =
         '<div class="card" style="margin-top:14px">' +
         '<p class="eyebrow">Saved</p>' +
@@ -2211,21 +2310,24 @@
         manualError = "";
         var deadline1 = datetimeLocalToIso(fd.get("deadline"));
         var exam = { id: genId("e"), courseId: UI.teacherCourseId, title: title, status: "open", deadline: deadline1, questions: qs, createdAt: new Date().toISOString() };
+        var draftBackup1 = DRAFT;
         DRAFT = freshDraft();
         answerKeyMsg = "";
         savedExamNotice = { title: title, courseId: UI.teacherCourseId, hasDeadline: !!deadline1 };
         UI.builderOpen = false;
-        applyAction({ type: "addExam", exam: exam });
+        saveExam_(exam, draftBackup1);
       } else if (kind === "saveUploadExam") {
         var title2 = String(fd.get("title") || "").trim();
         if (!title2 || !DRAFT._parsed || !DRAFT._parsed.length) return;
         var deadline2 = datetimeLocalToIso(fd.get("deadline"));
         var exam2 = { id: genId("e"), courseId: UI.teacherCourseId, title: title2, status: "open", deadline: deadline2, questions: DRAFT._parsed, createdAt: new Date().toISOString() };
+        var draftBackup2 = DRAFT;
+        draftBackup2.title = title2;
         DRAFT = freshDraft();
         answerKeyMsg = "";
         savedExamNotice = { title: title2, courseId: UI.teacherCourseId, hasDeadline: !!deadline2 };
         UI.builderOpen = false;
-        applyAction({ type: "addExam", exam: exam2 });
+        saveExam_(exam2, draftBackup2);
       } else if (kind === "overrideScore") {
         var subId = form.getAttribute("data-subid");
         var score = Number(fd.get("score"));
